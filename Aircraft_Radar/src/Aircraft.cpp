@@ -4,6 +4,10 @@
 #include <pthread.h>
 #include "Aircraft.h"
 #include "ATCTimer.h"
+#include <cstring>      // [NEW] std::memcpy
+#include <cerrno>       // [NEW] errno, ETIMEDOUT
+#include <time.h>       // [NEW] clock_gettime
+#include <sys/iomsg.h>  // [NEW] _IO_CONNECT, _IO_BASE, _IO_MAX
 
 using namespace std;
 //192.168.141.9
@@ -12,6 +16,17 @@ using namespace std;
 #define RADAR_CHANNEL_NAME "abdk_Radar" //attach point for AirTrafficControl
 /*#define Display_ID "display" //attach point for AirTrafficControl // You need to set this for Part 2 (Display)*/
 
+// [NEW] How long, from the start of each 1 s period, the plane listens for
+// messages. The remaining ~100 ms is slack before the next timer pulse.
+static const uint64_t RECEIVE_WINDOW_NS = 900000000ULL;   // 900 ms
+
+// [NEW] Current monotonic time in nanoseconds
+static uint64_t nowNs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 // Coen320_lab3(Task1):
 	// Worker function parameters: (void*)this
 	//Note: you need to verify if the thread creation is successful, otherwise print the error
@@ -19,6 +34,9 @@ using namespace std;
 // Part of Task 1: // Worker function: updatePositionThread
 void* updatePositionThread(void* arg) {
     Aircraft* aircraft = static_cast<Aircraft*>(arg);
+    // [NEW] Rate-monotonic priority (period 1 s) + run on CPU 0.
+    // Done before updatePosition() creates its ATCTimer.
+    configureRealTimeThread(PRIO_PERIOD_1S, "Aircraft");
     return reinterpret_cast<void*>(aircraft->updatePosition());
 }
 
@@ -53,9 +71,11 @@ void Aircraft::printInitialAircraftData() const {
 
 
 void Aircraft::changeHeading(double Vx, double Vy, double Vz){
-	if (Vx > 0) speedX = Vx;
-	if (Vy > 0) speedY = Vy;
-	if (Vz > 0) speedZ = Vz;
+	// [CHANGED] Assign all three components: zero and negative speeds are valid
+	// directions (e.g. "speed 3 100 -500 -750"), so they must not be ignored.
+	speedX = Vx;
+	speedY = Vy;
+	speedZ = Vz;
 }
 
 //Task 2
@@ -93,6 +113,7 @@ Message Aircraft::createPositionUpdateMessage(int planeID, const msg_plane_info&
 int Aircraft::updatePosition() {
     ATCTimer timer(1, 0);
     int currentTime = 0;  // Variable to track current time
+    ExecStats stats("Aircraft " + std::to_string(id) + " (update + replies)");  // [NEW]
 
 
 
@@ -146,6 +167,9 @@ int Aircraft::updatePosition() {
 
     // Start the position update loop
     while (true) {
+        const uint64_t periodStart = nowNs();   // [NEW] start of this 1 s period
+        timer.tick();                           // [NEW] measure the update's execution time
+
         // Update position based on velocity
         posX += speedX;
         posY += speedY;
@@ -171,13 +195,48 @@ int Aircraft::updatePosition() {
             break;  // Exit the loop if out of bounds
         }
 
+        double busyMs = timer.tock();   // [NEW] execution time of the update itself
+
         // Check for incoming position update requests from Radar
         // Buffer to handle largest message size
         char buffer[sizeof(Message_inter_process)]; // size of message_inter_process because it's the largest message, so we are making sure we can capture any type of message basically
+
+        // [NEW] Keep answering requests (Radar polls, operator commands, QNX connect
+        // messages) until 900 ms after the start of this period. The timeout makes
+        // sure the plane never blocks past its 1 s period if nobody sends anything,
+        // and several messages in the same period are all answered.
+        const uint64_t deadline = periodStart + RECEIVE_WINDOW_NS;
+        while (true) {
+            uint64_t now = nowNs();
+            if (now >= deadline) break;
+            uint64_t remaining = deadline - now;
+            TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, NULL, &remaining, NULL);
+
         //Receive ID from the MsgReceive fn. It identifies which sender the message came from so QNX knows who to unblock when we reply
         int rcvid = MsgReceive(Plane_channel->chid, buffer, sizeof(buffer), NULL);
 
+        // [NEW] Timeout = receive window is over; rcvid 0 = pulse (nothing to reply to)
+        if (rcvid == -1 && errno == ETIMEDOUT) break;
+        if (rcvid == 0) continue;
+
         if (rcvid != -1) {
+            timer.tick();   // [NEW] measure the time spent answering this message
+
+            // [NEW] name_open() (used by the Radar and the Communications System)
+            // first sends an internal _IO_CONNECT message; the sender stays blocked
+            // until we answer it. Other internal I/O messages are rejected.
+            uint16_t ioType;
+            std::memcpy(&ioType, buffer, sizeof(ioType));
+            if (ioType == _IO_CONNECT) {
+                MsgReply(rcvid, EOK, NULL, 0);
+                busyMs += timer.tock();
+                continue;
+            }
+            if (ioType > _IO_BASE && ioType <= _IO_MAX) {
+                MsgError(rcvid, ENOSYS);
+                busyMs += timer.tock();
+                continue;
+            }
 
         	bool isInterProcess = buffer[0] & 0x01; //look at first byte
             // isInterProcess = 1 -> Operator/Comms System is sending the msg
@@ -198,6 +257,15 @@ int Aircraft::updatePosition() {
         	            std::memcpy(&h, receivedMsg->data.data(), sizeof(h));
         	            // Apply the new velocity vector: this changes the plane's direction of travel
         	            changeHeading(h.VelocityX, h.VelocityY, h.VelocityZ);
+        	            { std::ostringstream cmd; cmd << "Plane "
+        	            << id
+						<< ": operator changed speed to ("
+						<< speedX
+						<< ", "
+						<< speedY
+						<< ", "
+						<< speedZ << ")";
+        	            logLine(cmd.str()); }   // [NEW]
         	            break;   // stop here: without break, execution would fall through into the next case
         	        }
 
@@ -209,6 +277,7 @@ int Aircraft::updatePosition() {
         	            posX = p.x;
         	            posY = p.y;
         	            posZ = p.z;
+        	            { std::ostringstream cmd; cmd << "Plane " << id << ": operator moved plane to (" << posX << ", " << posY << ", " << posZ << ")"; logLine(cmd.str()); }   // [NEW]
         	            break;
         	        }
 
@@ -216,7 +285,7 @@ int Aircraft::updatePosition() {
         	            msg_change_heading h;   // reuses this struct because it has an 'altitude' field
         	            std::memcpy(&h, receivedMsg->data.data(), sizeof(h));
         	            posZ = h.altitude;      // altitude is the Z axis in our airspace model
-        	            break;
+        	            { std::ostringstream cmd; cmd << "Plane " << id << ": operator changed altitude to " << posZ; logLine(cmd.str()); }   // [NEW]
         	        }
 
         	        default:
@@ -237,17 +306,25 @@ int Aircraft::updatePosition() {
             	if (receivedMsg->type == MessageType::REQUEST_POSITION) {
             	    msg_plane_info positionData = {id, posX, posY, posZ, speedX, speedY, speedZ};
             	    MsgReply(rcvid, 0, &positionData, sizeof(positionData));
+            	} else {
+            	    MsgError(rcvid, ENOSYS);   // [NEW] unknown request: still unblock the sender
             	}
             }
+            busyMs += timer.tock();   // [NEW]
         }
         else {
         	std::cout << "Messenger ID not found; if statement rcvid failed";
+        	break;   // [NEW] leave the receive window on error
         }
+        }   // [NEW] end of the receive window
+
+        stats.add(busyMs);   // [NEW] execution time of this period
 
         // Wait for the next time step
         timer.waitTimer();
     }
 
+    logLine(stats.report());   // [NEW] best / worst / average execution time
     name_detach(Plane_channel, 0);
     pthread_exit(NULL);
 
@@ -262,6 +339,3 @@ int Aircraft::getArrivalTime() {
 int Aircraft::getID(){
 	return id;
 }
-
-
-

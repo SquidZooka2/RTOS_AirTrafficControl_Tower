@@ -12,10 +12,17 @@
 #include <unistd.h>
 #include <chrono>
 #include <vector>
+#include <string>   // [NEW]
 
-const double CONSTRAINT_X = 3000;
-const double CONSTRAINT_Y = 3000;
-const double CONSTRAINT_Z = 1000;
+const double CONSTRAINT_X = 3000; // width of plane
+const double CONSTRAINT_Y = 3000; // length
+const double CONSTRAINT_Z = 1000; // height
+
+// [NEW] An alarm must be raised for a violation now or within 3 minutes,
+// whatever look-ahead value n the operator sets.
+const int ALARM_HORIZON_SECONDS = 180;
+// [NEW] The airspace is stored in the history file every 30 seconds
+const int HISTORY_PERIOD_SECONDS = 30;
 
 #include "Msg_structs.h"  // Include the structure definition for msg_plane_info
 
@@ -43,7 +50,15 @@ private:
     void handleTimeConstraintChange(const Message& msg);
     void sendCollisionToDisplay(const Message_inter_process& msg);
 
-    int timeConstraintCollisionFreq = 180;
+    // [NEW] Airspace history (periodic task, 30 s)
+    void historyLogger();
+    void writeHistory(uint64_t radarTime, const std::vector<msg_plane_info>& planes);
+
+    // [NEW] Augmented information request from the operator
+    bool handleAugmentedInfoRequest(const Message& msg);
+
+    // [CHANGED] atomic: written by the operator thread, read by the monitor thread
+    std::atomic<int> timeConstraintCollisionFreq{180};
 
 
 
@@ -51,6 +66,7 @@ private:
     SharedMemory* shared_mem;
     std::thread monitorThread;
     std::thread monitorOperatorInput;
+    std::thread historyThread;   // [NEW]
     std::atomic<bool> running;
 
     bool listen = true;

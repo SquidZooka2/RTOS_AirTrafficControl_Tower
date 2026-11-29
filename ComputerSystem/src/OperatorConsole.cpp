@@ -5,6 +5,7 @@
 //     speed    <planeID> <vx> <vy> <vz>   change a plane's velocity
 //     position <planeID> <x> <y> <z>      move a plane to a new position
 //     altitude <planeID> <z>              change a plane's altitude
+//     info     <planeID>                  [NEW] show FL, speed and position on the Display
 //     time     <seconds>                  change the collision look-ahead time
 //     help                                show this list
 //     exit                                close the console
@@ -12,12 +13,14 @@
 // ============================================================================
 
 #include "OperatorConsole.h"
+#include "ATCTimer.h"     // [NEW] configureRealTimeThread
 
 #include <string>
 #include <sstream>        // std::istringstream = split a line of text into words/numbers
 #include <fstream>        // std::ofstream     = write to a file
 #include <cstring>        // std::memset       = fill memory with a value
 #include <cstdio>         // perror            = print a readable system error
+#include <ctime>          // [NEW] time, strftime = timestamp of each logged command
 #include <unistd.h>       // STDIN_FILENO      = the number that identifies the keyboard input
 #include <sys/select.h>   // select            = wait for keyboard input, with a time limit
 #include <sys/time.h>     // struct timeval    = a time duration
@@ -38,6 +41,7 @@ static void printHelp() {
               "  speed    <id> <vx> <vy> <vz>   e.g. speed 3 100 -500 -750\n"
               "  position <id> <x> <y> <z>      e.g. position 2 75000 75000 35000\n"
               "  altitude <id> <z>              e.g. altitude 1 39000\n"
+              "  info     <id>                  e.g. info 1   (FL, speed, position)\n"   // [NEW]
               "  time     <seconds>             e.g. time 60\n"
               "  help                           show this list\n"
               "  exit                           close the console\n"
@@ -103,7 +107,11 @@ void OperatorConsole::logCommand(const std::string& command) {
     // std::ios::app = "append": add to the end of the file instead of erasing it.
     std::ofstream logFile("operator_commands.log", std::ios::app);
     if (logFile.is_open()) {
-        logFile << command << "\n";
+        // [CHANGED] each line starts with the wall-clock time of the command
+        time_t now = time(NULL);
+        char stamp[32];
+        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
+        logFile << stamp << " | " << command << "\n";
     }
     // If the file can't be opened we silently skip it; logging is optional.
 }
@@ -113,6 +121,9 @@ void OperatorConsole::logCommand(const std::string& command) {
 // Repeat: wait for a line -> split it -> build a Message -> send it.
 // ============================================================================
 void OperatorConsole::HandleConsoleInputs() {
+    // [NEW] Sporadic task (polled every 0.5 s): lowest RM priority + run on CPU 0
+    configureRealTimeThread(PRIO_SPORADIC, "Operator console");
+
     printHelp();
 
     while (!exit) {
@@ -199,6 +210,15 @@ void OperatorConsole::HandleConsoleInputs() {
                 msg.planeID          = id;
                 msg.data             = &heading;           // the aircraft reads the 'altitude' field
                 msg.dataSize         = sizeof(heading);
+                parsedOk = true;
+            }
+        }
+        else if (command == "info") {                      // [NEW] augmented information request
+            if (in >> id) {
+                msg.type             = MessageType::REQUEST_AUGMENTED_INFO;
+                msg.planeID          = id;
+                msg.data             = NULL;               // the plane ID is all that is needed
+                msg.dataSize         = 0;
                 parsedOk = true;
             }
         }

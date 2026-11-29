@@ -48,6 +48,11 @@
 #include <sys/syspage.h>
 #include <inttypes.h>
 #include <stdint.h>
+#include <sched.h>     // [NEW] SCHED_FIFO, sched_param
+#include <string>      // [NEW] ExecStats
+#include <sstream>     // [NEW] ExecStats
+#include <iomanip>     // [NEW] ExecStats
+#include <cstring>     // [NEW] memset, strerror
 
 class ATCTimer {
 	int channel_id;  		// The ID of the message channel
@@ -87,6 +92,75 @@ public:
 	double tock();
 
 	virtual ~ATCTimer(); //destructor
+};
+
+// ============================================================================
+// [NEW] Real-time helpers shared by all tasks
+//
+// Rate-monotonic priority assignment (QNX: higher number = higher priority).
+// Shorter period -> higher priority:
+//   Global clock (tick counter)                                    -> 31
+//   Period 1 s  : aircraft threads, radar polling, collision check -> 30
+//   Period 5 s  : display refresh (display.cpp uses the same value) -> 25
+//   Period 30 s : airspace history logger                          -> 20
+//   Sporadic    : operator console, command listener, comms,
+//                 radar arrival/departure listener (handled by
+//                 periodic polling with timeouts)                  -> 15
+// ============================================================================
+const int PRIO_CLOCK      = 31;
+const int PRIO_PERIOD_1S  = 30;
+const int PRIO_PERIOD_5S  = 25;
+const int PRIO_PERIOD_30S = 20;
+const int PRIO_SPORADIC   = 15;
+
+// [NEW] Call as the FIRST line of a thread function, before creating any
+// ATCTimer in that thread (the timer pulses are delivered at the priority the
+// thread has when the timer is created).
+//  - pins the calling thread to CPU 0 (all tasks share a single processor)
+//  - sets its SCHED_FIFO priority
+inline void configureRealTimeThread(int priority, const char* who) {
+    if (ThreadCtl(_NTO_TCTL_RUNMASK, (void*)(uintptr_t)0x1) == -1) {
+        std::cerr << who << ": could not pin thread to CPU 0 (" << strerror(errno) << ")\n";
+    }
+    struct sched_param param;
+    std::memset(&param, 0, sizeof(param));
+    param.sched_priority = priority;
+    int err = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+    if (err != 0) {
+        std::cerr << who << ": could not set priority " << priority
+                  << " (" << strerror(err) << ")\n";
+    }
+}
+
+// [NEW] Best / worst / average execution time of one periodic task, in ms.
+// Fill it with tick()/tock() around the work part of each period (not the wait).
+// Each ExecStats object is used by one thread only, so no lock is needed.
+struct ExecStats {
+    std::string name;
+    double best  = 1e18;
+    double worst = 0.0;
+    double total = 0.0;
+    unsigned long count = 0;
+
+    explicit ExecStats(const std::string& taskName) : name(taskName) {}
+
+    void add(double ms) {
+        if (ms < best)  best  = ms;
+        if (ms > worst) worst = ms;
+        total += ms;
+        ++count;
+    }
+
+    std::string report() const {
+        std::ostringstream os;
+        os << std::fixed << std::setprecision(4) << "[EXEC TIME] " << name
+           << ": samples=" << count;
+        if (count > 0) {
+            os << "  best=" << best << " ms  worst=" << worst
+               << " ms  avg=" << (total / count) << " ms";
+        }
+        return os.str();
+    }
 };
 
 #endif /* ATCTIMER_H_ */

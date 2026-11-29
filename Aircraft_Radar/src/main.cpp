@@ -1,6 +1,7 @@
 #include "AirTrafficControl.h"
 #include "Radar.h"
 #include "ATCTimer.h"
+#include <string>
 
 // Global tick counter
 uint64_t tick_counter = 0; // Counter for time ticks
@@ -8,6 +9,7 @@ std::atomic<bool> running(true);  // Flag to control the timer thread
 
 // Function to increment the tick_counter every second
 void timer_tick() {
+    configureRealTimeThread(PRIO_CLOCK, "Clock");   // [NEW] global clock: highest priority, CPU 0
     while (running) {
         std::this_thread::sleep_for(std::chrono::seconds(1));  // Sleep for 1 second
         tick_counter++;  // Increment the tick counter
@@ -16,11 +18,18 @@ void timer_tick() {
 }
 
 
-int main() {
+int main(int argc, char* argv[]) {   // [CHANGED] the input file can be passed as an argument
+    // [NEW] Pin to CPU 0 and use the 1 s priority. The Radar's ATCTimer is created
+    // by this thread (in the Radar constructor), so its pulses get this priority,
+    // which is the Radar polling thread's rate-monotonic priority.
+    configureRealTimeThread(PRIO_PERIOD_1S, "ATC main");
+
     // Create the AirTrafficControl instance
     AirTrafficControl atc;
 
-    atc.readPlanesFromFile("/tmp/planes_2.txt");  // Ensure the file is in the correct directory
+    // [NEW] e.g. ./ATC /tmp/planes_high.txt  (default: the original file)
+    std::string inputFile = (argc > 1) ? argv[1] : "/tmp/planes_2.txt";
+    atc.readPlanesFromFile(inputFile);  // Ensure the file is in the correct directory
 
     Radar radar(tick_counter);
 

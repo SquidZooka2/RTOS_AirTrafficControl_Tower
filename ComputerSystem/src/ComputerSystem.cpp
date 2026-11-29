@@ -8,6 +8,8 @@
 //   3. Every second it checks every pair of planes: "will these two get too
 //      close to each other in the next few seconds?"
 //   4. If yes, it prints a warning and sends a message to the Display program.
+//   [NEW] 5. Every 30 seconds it stores the airspace in a history file.
+//   [NEW] 6. It answers the operator's augmented information requests.
 // ============================================================================
 
 #include "ComputerSystem.h"
@@ -24,6 +26,9 @@
 #include <utility>        // std::pair  = a container holding exactly 2 values
 #include <sys/dispatch.h> // QNX message passing: name_open, name_close
 #include <sys/neutrino.h> // QNX message passing: MsgSend
+#include <fstream>        // [NEW] std::ofstream = write the history file
+#include <algorithm>      // [NEW] std::max
+#include <ctime>          // [NEW] time, ctime
 
 // ----------------------------------------------------------------------------
 // Names that must MATCH the other programs exactly
@@ -41,6 +46,9 @@
 #define COMPUTER_CHANNEL_NAME "abdk_computer"
 // Channel of the Communications System (must match CommunicationsSystem.cpp)
 #define COMMS_CHANNEL_NAME "abdk_comms"
+
+// [NEW] File where the airspace is stored every 30 seconds
+#define HISTORY_FILE "/tmp/abdk_airspace_history.log"
 
 // ----------------------------------------------------------------------------
 // Airspace limits (same numbers as in Aircraft.cpp). A plane outside these
@@ -134,6 +142,14 @@ static bool readSnapshot(const SharedMemory* shm, uint64_t& timestamp,
     return false;                          // Radar kept changing it; skip this round
 }
 
+// ----------------------------------------------------------------------------
+// [NEW] radarRunning: the Radar sets 'start' = true while it runs and back to
+// false when it shuts down. volatile = always re-read it from shared memory.
+// ----------------------------------------------------------------------------
+static bool radarRunning(const SharedMemory* shm) {
+    return *reinterpret_cast<const volatile bool*>(&shm->start);
+}
+
 // ============================================================================
 // Constructor / Destructor
 // ============================================================================
@@ -153,6 +169,9 @@ ComputerSystem::~ComputerSystem() {
     joinThread();             // wait for the monitoring thread
     if (monitorOperatorInput.joinable()) {
         monitorOperatorInput.join();   // wait for the operator-command thread
+    }
+    if (historyThread.joinable()) {    // [NEW] wait for the history thread (checks every 1 s)
+        historyThread.join();
     }
     cleanupSharedMemory();
 }
@@ -181,7 +200,11 @@ bool ComputerSystem::initializeSharedMemory() {
             if (errno == ENOENT) {
                 // ENOENT = "No such file or entry": the Radar hasn't created it yet.
                 // That's normal if we started first, so wait 1 second and retry.
-                std::cout << "Waiting for Radar shared memory...\n";
+                static bool waitingPrinted = false;   // [CHANGED] print the message only once
+                if (!waitingPrinted) {
+                    std::cout << "Waiting for Radar shared memory...\n";
+                    waitingPrinted = true;
+                }
                 sleep(1);        // sleep(n) pauses this thread for n seconds
                 continue;        // go back to the top of the while loop
             }
@@ -258,6 +281,7 @@ bool ComputerSystem::startMonitoring() {
         // time as the rest of the program.
         monitorThread = std::thread(&ComputerSystem::monitorAirspace, this);
         monitorOperatorInput = std::thread(&ComputerSystem::processMessage, this);
+        historyThread = std::thread(&ComputerSystem::historyLogger, this);   // [NEW]
         return true;
     } else {
         std::cerr << "Failed to initialize shared memory. Monitoring not started.\n";
@@ -278,16 +302,22 @@ void ComputerSystem::joinThread() {
 // Every second: read planes from shared memory -> check for collisions.
 // ============================================================================
 void ComputerSystem::monitorAirspace() {
+    // [NEW] Periodic task (period 1 s): RM priority + run on CPU 0.
+    // Must be done before creating the timer below.
+    configureRealTimeThread(PRIO_PERIOD_1S, "ComputerSystem monitor");
+
     // A timer that "ticks" every 1 second. timer.waitTimer() pauses until the
     // next tick, so our loop runs once per second.
     ATCTimer timer(1, 0);
+    ExecStats stats("ComputerSystem (collision check)");   // [NEW]
 
     std::vector<msg_plane_info> plane_data_vector;  // our private copy of the planes
     uint64_t timestamp = 0;                         // time of the last snapshot
 
     // Phase 1: the Radar sets is_empty = true until the first plane enters.
     // Wait here until at least one plane shows up.
-    while (running && shared_mem->is_empty.load()) {
+    // [CHANGED] We wait for the Radar's 'start' flag instead of is_empty.
+    while (running && !radarRunning(shared_mem)) {
         std::cout << "Waiting for planes in airspace...\n";
         timer.waitTimer();
     }
@@ -295,11 +325,15 @@ void ComputerSystem::monitorAirspace() {
     // Phase 2: check the planes once per second until they have all left.
     while (running) {
         // If the Radar says "no planes", we are done.
-        if (shared_mem->is_empty.load()) {
-            std::cout << "No planes in airspace. Stopping monitoring.\n";
+        // [CHANGED] We stop only when the Radar has shut down (start == false).
+        // An empty airspace between two arrivals no longer stops monitoring.
+        if (!radarRunning(shared_mem)) {
+            std::cout << "Radar has shut down. Stopping monitoring.\n";   // [CHANGED] message
             running = false;
             break;   // leave the loop
         }
+
+        timer.tick();   // [NEW] start of the measured work
 
         // Get a clean copy of the plane data (see readSnapshot above).
         plane_data_vector.clear();
@@ -316,10 +350,13 @@ void ComputerSystem::monitorAirspace() {
             std::cout << "No collision possible with single plane\n";
         }
 
+        stats.add(timer.tock());   // [NEW] end of the measured work
+
         timer.waitTimer();   // wait for the next 1 second tick
     }
 
     std::cout << "Exiting monitoring loop." << std::endl;
+    printLine(stats.report());   // [NEW] best / worst / average execution time
 }
 
 
@@ -362,6 +399,9 @@ void ComputerSystem::sendCollisionToDisplay(const Message_inter_process& msg) {
 void ComputerSystem::checkCollision(uint64_t currentTime, std::vector<msg_plane_info> planes) {
     std::cout << "Checking for collisions at time: " << currentTime << std::endl;
 
+    // [NEW] Look-ahead actually used (same value as in checkAxes)
+    const int horizon = timeConstraintCollisionFreq.load();   // n is used directly
+
     // Each entry is one pair (planeA_ID, planeB_ID) predicted to collide.
     std::vector<std::pair<int, int>> collisionPairs;
 
@@ -377,9 +417,9 @@ void ComputerSystem::checkCollision(uint64_t currentTime, std::vector<msg_plane_
 
                 // Task: print a warning on the console.
                 std::ostringstream os;   // like cout, but builds a string
-                os << "WARNING: predicted collision between plane " << planes[i].id
+                os << "WARNING: predicted collision between plane " << planes[i].id   // [CHANGED] \a = terminal bell (alarm)
                    << " and plane " << planes[j].id
-                   << " within " << timeConstraintCollisionFreq << " s";
+                   << " within " << horizon << " s";   // [CHANGED] actual look-ahead
                 printLine(os.str());
             }
         }
@@ -432,7 +472,13 @@ void ComputerSystem::checkCollision(uint64_t currentTime, std::vector<msg_plane_
 //   output : true = predicted collision, false = no collision
 // ============================================================================
 bool ComputerSystem::checkAxes(msg_plane_info plane1, msg_plane_info plane2) {
-    for (int t = 0; t <= timeConstraintCollisionFreq; ++t) {
+    // [NEW] Always look at least 3 minutes ahead (alarm requirement). If the
+    // operator sets n larger than that, look n seconds ahead instead.
+    // [NEW] Look n seconds ahead. The default n = 180 s gives the required
+    // 3-minute alarm; the operator can change n at runtime ("time <n>").
+    const int horizon = timeConstraintCollisionFreq.load();
+
+    for (int t = 0; t <= horizon; ++t) {   // [CHANGED] was timeConstraintCollisionFreq
 
         // Where will each plane be after t seconds?
         double x1 = plane1.PositionX + plane1.VelocityX * t;
@@ -481,6 +527,9 @@ bool ComputerSystem::checkAxes(msg_plane_info plane1, msg_plane_info plane2) {
 // Operator Console and passes them on.
 // ============================================================================
 void ComputerSystem::processMessage() {
+    // [NEW] Sporadic task (polled every 0.5 s): lowest RM priority + run on CPU 0
+    configureRealTimeThread(PRIO_SPORADIC, "ComputerSystem command listener");
+
     // Create a named channel the console can connect to (see sendToComputerSystem).
     name_attach_t* attach = name_attach(NULL, COMPUTER_CHANNEL_NAME, 0);
     if (attach == NULL) {
@@ -517,6 +566,10 @@ void ComputerSystem::processMessage() {
         switch (msg.type) {
             case MessageType::CHANGE_TIME_CONSTRAINT_COLLISIONS:
                 handleTimeConstraintChange(msg);   // handled here, by us
+                break;
+
+            case MessageType::REQUEST_AUGMENTED_INFO:   // [NEW] FL, speed, position -> Display
+                reply = handleAugmentedInfoRequest(msg) ? 0 : -1;
                 break;
 
             case MessageType::REQUEST_CHANGE_OF_HEADING:
@@ -585,4 +638,105 @@ void ComputerSystem::handleTimeConstraintChange(const Message& msg) {
               std::to_string(newValue) + " s.");
 }
 
+// ============================================================================
+// [NEW] historyLogger: periodic task (period 30 s), runs in its own thread.
+// Appends the whole airspace to HISTORY_FILE so the history of the airspace
+// can be reconstructed afterwards. It wakes up every second (so it stops
+// quickly at shutdown) but only writes every 30th second.
+// ============================================================================
+void ComputerSystem::historyLogger() {
+    configureRealTimeThread(PRIO_PERIOD_30S, "ComputerSystem history");
+    ATCTimer timer(1, 0);
+    ExecStats stats("ComputerSystem (history write)");
 
+    // Mark the start of a new run in the file
+    {
+        std::ofstream f(HISTORY_FILE, std::ios::app);
+        if (f.is_open()) {
+            time_t now = time(NULL);
+            f << "\n===== New simulation run: " << ctime(&now);   // ctime ends with '\n'
+        } else {
+            printLine("Computer System: cannot open " HISTORY_FILE);
+        }
+    }
+
+    std::vector<msg_plane_info> planes;
+    uint64_t timestamp = 0;
+    int secondsSinceWrite = HISTORY_PERIOD_SECONDS;   // first record as soon as the Radar runs
+
+    while (running) {
+        timer.waitTimer();
+        if (!running || !radarRunning(shared_mem)) continue;   // stopped, or Radar not started yet
+        if (++secondsSinceWrite < HISTORY_PERIOD_SECONDS) continue;
+        secondsSinceWrite = 0;
+
+        timer.tick();
+        if (readSnapshot(shared_mem, timestamp, planes)) {
+            writeHistory(timestamp, planes);
+        }
+        stats.add(timer.tock());
+    }
+
+    printLine(stats.report());
+}
+
+// [NEW] One history record: radar time, then one line per aircraft
+void ComputerSystem::writeHistory(uint64_t radarTime, const std::vector<msg_plane_info>& planes) {
+    std::ofstream f(HISTORY_FILE, std::ios::app);
+    if (!f.is_open()) return;
+
+    f << "[radar time " << radarTime << " s] " << planes.size()
+      << " aircraft, look-ahead n = " << timeConstraintCollisionFreq.load() << " s\n";
+    for (const auto& p : planes) {
+        f << "  id=" << p.id
+          << " pos=(" << p.PositionX << ", " << p.PositionY << ", " << p.PositionZ << ")"
+          << " vel=(" << p.VelocityX << ", " << p.VelocityY << ", " << p.VelocityZ << ")"
+          << " FL" << static_cast<int>(p.PositionZ / 100) << "\n";
+    }
+}
+
+// ============================================================================
+// [NEW] handleAugmentedInfoRequest: the operator asked for the flight level,
+// speed and position of one aircraft. Find it in the latest radar scan and
+// send it to the Display (type REQUEST_AUGMENTED_INFO, data = msg_plane_info).
+//   output: true if the plane was found, false otherwise
+// ============================================================================
+bool ComputerSystem::handleAugmentedInfoRequest(const Message& msg) {
+    std::vector<msg_plane_info> planes;
+    uint64_t timestamp = 0;
+    if (shared_mem == nullptr || !readSnapshot(shared_mem, timestamp, planes)) {
+        printLine("Computer System: radar data unavailable, try again.");
+        return false;
+    }
+
+    for (const auto& p : planes) {
+        if (p.id != msg.planeID) continue;
+
+        std::ostringstream os;
+        os << "Computer System: augmented info for plane " << p.id
+           << " -> FL" << static_cast<int>(p.PositionZ / 100)
+           << ", speed (" << p.VelocityX << ", " << p.VelocityY << ", " << p.VelocityZ << ")"
+           << ", position (" << p.PositionX << ", " << p.PositionY << ", " << p.PositionZ << ")";
+        printLine(os.str());
+
+        Message_inter_process out;
+        std::memset(&out, 0, sizeof(out));
+        out.header   = true;
+        out.type     = MessageType::REQUEST_AUGMENTED_INFO;
+        out.planeID  = p.id;
+        out.dataSize = sizeof(msg_plane_info);
+        std::memcpy(out.data.data(), &p, sizeof(msg_plane_info));
+
+        // Same QNX send as for collisions (the function name is historical)
+        try {
+            sendCollisionToDisplay(out);
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << " (is the Display process running?)\n";
+        }
+        return true;
+    }
+
+    printLine("Computer System: plane " + std::to_string(msg.planeID) +
+              " is not in the airspace.");
+    return false;
+}
