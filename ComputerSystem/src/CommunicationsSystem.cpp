@@ -9,6 +9,7 @@
 // ============================================================================
 
 #include "CommunicationsSystem.h"
+#include "ATCTimer.h"     // [NEW] configureRealTimeThread
 
 #include <atomic>         // std::atomic = a variable that is safe to share between threads
 #include <string>
@@ -22,6 +23,20 @@
 
 // Must be IDENTICAL to COMMS_CHANNEL_NAME in ComputerSystem.cpp.
 #define COMMS_CHANNEL_NAME "abdk_comms"
+
+// [NEW] Must be IDENTICAL to DISPLAY_CHANNEL in display.cpp.
+#define DISPLAY_CHANNEL_NAME "abdk_display"
+
+// [NEW] notifyDisplay: after a command reached a plane, send the same message to
+// the Display so it can show the change right away. If the Display is not
+// running we simply skip it.
+static void notifyDisplay(const Message_inter_process& out) {
+    int display = name_open(DISPLAY_CHANNEL_NAME, 0);
+    if (display == -1) return;
+    int reply = 0;
+    MsgSend(display, &out, sizeof(out), &reply, sizeof(reply));
+    name_close(display);
+}
 
 // Defined in ComputerSystem.cpp (thread-safe printing).
 void printLine(const std::string& text);
@@ -72,6 +87,9 @@ CommunicationsSystem::~CommunicationsSystem() {
 //   4. MsgReply     -> tell the sender we are done (this un-blocks its MsgSend).
 // ============================================================================
 void CommunicationsSystem::HandleCommunications() {
+    // [NEW] Sporadic task (polled every 0.5 s): lowest RM priority + run on CPU 0
+    configureRealTimeThread(PRIO_SPORADIC, "Communications System");
+
     // name_attach(NULL, name, 0): registers 'name' and creates a channel.
     // Returns a pointer to a structure (attach->chid is the channel ID),
     // or NULL on failure.
@@ -177,6 +195,7 @@ void CommunicationsSystem::messageAircraft(const Message& msg) {
     } else {
         printLine("Communications System: command delivered to plane " +
                   std::to_string(msg.planeID) + ".");
+        notifyDisplay(out);   // [NEW] show the change on the Display
     }
     name_close(plane);
 }

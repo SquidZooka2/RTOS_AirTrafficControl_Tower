@@ -55,6 +55,9 @@ std::vector<msg_plane_info>& Radar::getActiveBuffer() {
 //To choose the channel with concatenating your group name with "Radar"
 //Note: It is critical to not interfere with other groups
 void Radar::ListenAirspaceArrivalAndDeparture() {
+	// [NEW] Sporadic task (arrivals/departures): lowest RM priority + run on CPU 0
+	configureRealTimeThread(PRIO_SPORADIC, "Radar arrival/departure listener");
+
 	if (Radar_channel == NULL) {
 		std::cerr << "Failed to create channel for Radar" << std::endl;
 		exit(EXIT_FAILURE);
@@ -91,9 +94,13 @@ void Radar::ListenAirspaceArrivalAndDeparture() {
 }
 
 void Radar::ListenUpdatePosition() {
+    // [NEW] Periodic task (period 1 s): RM priority + run on CPU 0
+    configureRealTimeThread(PRIO_PERIOD_1S, "Radar poller");
+    ExecStats stats("Radar (poll airspace + write shared memory)");   // [NEW]
 
     while (!stopThreads.load()) {
     	timer.waitTimer(); // Wait for the next timer interval before polling again
+    	timer.tick();      // [NEW] start of the measured work
     	// Only poll airspace if there are planes
         if (!planesInAirspace.empty()) {
             pollAirspace();  // Call pollAirspace() to gather position data
@@ -106,8 +113,10 @@ void Radar::ListenUpdatePosition() {
         } else{
         	//std::cout << "Airspace is empty\n";
         }
+        stats.add(timer.tock());   // [NEW] end of the measured work
 
     }
+    logLine(stats.report());   // [NEW] best / worst / average execution time
 }
 
 void Radar::pollAirspace(){
@@ -139,12 +148,13 @@ void Radar::pollAirspace(){
 				continue;
 			}
 		}
+	}
 
-
-		{
-			std::lock_guard<std::mutex> lock(bufferSwitchMutex);
-		    activeBufferIndex = inactiveBufferIndex;
-		}
+	// [CHANGED] Buffer switch moved out of the for loop: swap ONCE, after the
+	// whole scan is complete (it used to swap after every plane).
+	{
+		std::lock_guard<std::mutex> lock(bufferSwitchMutex);
+	    activeBufferIndex = inactiveBufferIndex;
 	}
 }
 
@@ -159,6 +169,7 @@ msg_plane_info Radar::getAircraftData(int id) {
 
     // Request message
     Message requestMsg;
+    std::memset(&requestMsg, 0, sizeof(requestMsg));   // [NEW] zero padding bytes: the aircraft inspects the first two bytes
     requestMsg.header = false;
     requestMsg.type = MessageType::REQUEST_POSITION;
     requestMsg.planeID = id;
@@ -248,6 +259,12 @@ void Radar::writeToSharedMemory() {
         std::vector<msg_plane_info>& activeBuffer = getActiveBuffer();
 
         sharedMemPtr->timestamp = tick_counter_ref;
+
+        // [NEW] start = true while the Radar is running. clearSharedMemory() (called
+        // by the destructor) sets it back to false, which tells the Computer System
+        // and the Display that the simulation is over. An empty airspace between two
+        // arrivals therefore no longer stops them.
+        sharedMemPtr->start = true;
 
         if (activeBuffer.empty()) {
             // No planes in the latest scan
